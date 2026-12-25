@@ -10210,6 +10210,7 @@ let _photoFlushBusy = false, _photoFlushAt = 0;
    removed from the other queues. Progress refreshes the clock, so "stale" now
    means no progress at all for fifteen minutes: a genuine wedge. */
 const _PHOTO_FLUSH_STALE_MS = 900000;
+const _PHOTO_RETRY_MS = 12 * 60 * 60 * 1000;   /* v353 - see flushPhotoQueue */
 function _photoFlushBeat(){ _photoFlushAt = Date.now(); }
 let _photoFlushLastErr = '';
 // Uploads one already-queued photo and applies the result to whatever
@@ -10297,7 +10298,12 @@ async function flushPhotoQueue(){
     }
     // #38 — skip images that have already failed many times so a permanently-bad
     // upload doesn't retry forever every cycle (kept in the queue, not deleted/lost).
-    const realItems = items.filter(it => !(it.dataUrl && it.dataUrl.slice(0,19)==='data:image/svg+xml;') && (it.tries||0) < 8);
+    /* v353 - "failed many times" is not always for good: the photo service also answers 4xx when
+       a limit is reached or a setting is wrong for a while. Such a photo gets one more try every
+       12 hours (at once if it has none noted), so it still goes when the service is well again.
+       A photo that uploaded but has no form to go into (applyFails) stays as it was. */
+    const realItems = items.filter(it => !(it.dataUrl && it.dataUrl.slice(0,19)==='data:image/svg+xml;')
+      && ((it.tries||0) < 8 || ((it.applyFails||0) < 8 && Math.abs(Date.now() - (it.triedAt||0)) >= _PHOTO_RETRY_MS)));
     /* v241 - a photo that has given up after 8 permanent failures is no longer
        "uploading...". Forgetting that this session queued it lets
        photoIsStranded tell the truth again, so the office stops waiting for
@@ -10315,7 +10321,7 @@ async function flushPhotoQueue(){
         // v22 bug#5a — only PERMANENT failures (Cloudinary 4xx: bad image/preset/auth)
         // count toward the #38 give-up cap. Transient failures (network drop, timeout,
         // 5xx) keep retrying, so a flaky field connection never permanently drops a photo.
-        if(/Cloudinary 4\d\d/.test(msg)) it.tries = (it.tries||0) + 1;
+        if(/Cloudinary 4\d\d/.test(msg)){ it.tries = (it.tries||0) + 1; it.triedAt = Date.now(); }   /* v353 - and when */
         await idbPut('photoQueue', it).catch(()=>{});
         failed++;
       }

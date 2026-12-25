@@ -5355,7 +5355,7 @@ async function fnoHandoverWrite(f, sent){
 }
 /* FARMERNO-HANDOVER-END */
 /* ============ STATE & STORAGE ============ */
-const APP_VERSION = 'v352';
+const APP_VERSION = 'v353';
 const STORE_KEY='sristi_haat_v2_real';
 let DB=null, ROUTE='dashboard', SORT={col:'_sortTs',dir:-1};
 const FILTERS={haat:{},conv:{},fcs:{}};
@@ -8024,6 +8024,14 @@ function _baseGoFull(key, st, offAlready){
   } else _attachFullKey(key, prev);
   if(!offAlready){ try{ st.off && st.off(); }catch(e){} }
 }
+/* v353 - the "no district" query is laid down first, so the others win. While this phone's own
+   write to a farmer is still on its way, the SDK also lists that farmer there, with nothing but
+   the fields just written (so: no district); that stub must not replace the full record the
+   district query holds. A farmer really without a district is in no district query. */
+function _scopedMergeOrder(parts){
+  const tags = Object.keys(parts);
+  return tags.filter(t => t === 'absent').concat(tags.filter(t => t !== 'absent'));
+}
 /* v311 - a phone's full download: its district queries, merged exactly as before, AND kept as the
    saved copy (checked against the previous copy for unstamped changes, like _attachFullKey) */
 function _attachPhoneFull(key, prev, queries, sc){
@@ -8051,7 +8059,7 @@ function _attachPhoneFull(key, prev, queries, sc){
       parts[q.tag] = q.wrapId ? (_val ? {[q.wrapId]: _val} : {}) : (_val || {});
       partsSeen.add(q.tag);
       const merged = {};
-      Object.keys(parts).forEach(tag => Object.assign(merged, parts[tag]));
+      _scopedMergeOrder(parts).forEach(tag => Object.assign(merged, parts[tag]));   /* v353 */
       _liveSnapshot[key] = merged;
       if(partsSeen.size < queries.length) return;
       try{
@@ -8379,7 +8387,7 @@ function attachLiveListener(){
           : (_val || {});
         partsSeen.add(q.tag);
         const merged={};
-        Object.keys(_scopedParts[key]).forEach(tag => Object.assign(merged, _scopedParts[key][tag]));
+        _scopedMergeOrder(_scopedParts[key]).forEach(tag => Object.assign(merged, _scopedParts[key][tag]));   /* v353 */
         _liveSnapshot[key]=merged;
         if(partsSeen.size < queries.length) return;
         _liveSnapshotSeen.add(key);
@@ -8513,6 +8521,16 @@ function _processLiveSnapshot(){
         (DB[col]||[]).forEach(r => { if(r && r.id) localById[r.id] = r; });
         cloud[col] = (cloud[col]||[]).map(rec => {
           if(!rec || !rec.id) return rec;
+          /* v353 - an unsent record on a page that stayed open: the same merge as v337 below, also
+             while it is shielded. Keeping this device's whole old copy made the next save send its
+             old values over what others had changed meanwhile. The object itself is kept (a screen
+             may be holding it); only its content is refreshed. */
+          if(_pb && localById[rec.id] && isLocallyProtected(col, rec.id)){
+            const _k = col + '/' + rec.id, _b = _pb[_k];
+            if(typeof _b === 'string' && _b !== '' && _pend.has(_k) && _refreshUnsentInPlace(_b, localById[rec.id], rec)){
+              _withMine.add(_k); return localById[rec.id];
+            }
+          }
           if(isLocallyProtected(col, rec.id) && localById[rec.id]){
             /* v310d - only a copy that really differs from the server's: a just-saved record whose
                echo is back is NOT substituted, or the next save would skip its field removals */
@@ -8859,10 +8877,21 @@ function _withPendingChanges(baseStr, local, server){
   new Set(Object.keys(loc).concat(Object.keys(base))).forEach(k => {
     if(k === '_u' || k === 'id' || k === '_localTouchAt' || FORM_FIELDS.indexOf(k) >= 0) return;
     if(_stableJson(loc[k]) === _stableJson(base[k])) return;      /* this device did not change it */
+    if(k === 'visits' && Array.isArray(loc[k])) loc[k] = _withServerVisits(loc[k], server[k], baseStr);   /* v353 - never without the visits others added */
     if(k in loc){ if(_stableJson(out[k]) !== _stableJson(loc[k])){ out[k] = loc[k]; n++; } }
     else if(k in out){ delete out[k]; n++; }                        /* this device removed it */
   });
   return n ? out : null;
+}
+/* v353 - _withPendingChanges written into the object this device already holds. false = the copy
+   from before the change could not be used, so nothing was touched. */
+function _refreshUnsentInPlace(baseStr, local, server){
+  try{ const b = JSON.parse(baseStr); if(!b || typeof b !== 'object') return false; JSON.stringify(_stripEphemeral(local)); }catch(e){ return false; }
+  if(!server || typeof server !== 'object' || (local.name && !server.name)) return false;   /* never from an incomplete copy */
+  const now = _withPendingChanges(baseStr, local, server) || server;
+  Object.keys(local).forEach(k => { if(!(k in now) && k !== '_localTouchAt' && FORM_FIELDS.indexOf(k) < 0) delete local[k]; });
+  Object.keys(now).forEach(k => { if(FORM_FIELDS.indexOf(k) < 0) local[k] = now[k]; });
+  return true;
 }
 /* Strip any still-pending (col,id) pairs out of a freshly-computed snapshot
    so they read as "new/changed" (prev[id]===undefined) on the very next
@@ -9079,6 +9108,39 @@ async function _serverDecisionAt(col, id){
     const vs = await Promise.all(res.map(r => r.json()));
     return {ok:true, at: _latestDecision(vs[0], vs[1])};
   }catch(e){ return {ok:false}; }
+}
+/* v353 - one value as the SERVER has it now (REST, like _serverDecisionAt just above). The SDK
+   answers from its own memory for anything it listens to, and on a page left open without signal
+   that memory is as old as the page. {ok:false} = could not find out. */
+async function _serverValue(path){
+  try{
+    if(!navigator.onLine) return {ok:false};
+    const u = (firebase.auth && firebase.auth().currentUser) || null;
+    if(!u || !FB_CONFIG || !FB_CONFIG.databaseURL) return {ok:false};
+    const _tg = await _fbWriteGuard(u.getIdToken(), 8000);
+    if(_tg.timedOut) return {ok:false};
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    try{
+      const res = await fetch(FB_CONFIG.databaseURL.replace(/\/$/,'') + '/' + FB_NAMESPACE + '/' + path
+        + '.json?auth=' + encodeURIComponent(_tg.value), {signal: ctrl.signal, cache: 'no-store'});
+      if(!res || !res.ok) return {ok:false, denied: !!res && (res.status === 401 || res.status === 403)};
+      return {ok:true, val: await res.json()};
+    } finally { clearTimeout(timer); }
+  }catch(e){ return {ok:false}; }
+}
+/* v353 - add to an outgoing visit list the visits the server has and this device never knew:
+   not in the list, and not in the copy from before this device's change (one that was there and
+   is not in the list any more was corrected here). */
+function _withServerVisits(list, serverVisits, baseStr){
+  let base = [];
+  try{ if(baseStr) base = _deltaVisitsOf(JSON.parse(baseStr).visits); }catch(e){}
+  const known = new Set(base.concat(list || []).map(_deltaVisitSig));
+  const unseen = _deltaVisitsOf(serverVisits).filter(v => v && !known.has(_deltaVisitSig(v)));
+  if(!unseen.length) return list;
+  const asBefore = {};
+  base.forEach(v => { if(v && v.recordedAt) asBefore[v.recordedAt] = _visitJson(v); });
+  return _mergeUnseenVisits(list, unseen, asBefore);
 }
 async function saveDB(silent){
   /* v309 - the offline copy is written right after the diff below (no await in between), from
@@ -9426,6 +9488,31 @@ async function saveDB(silent){
       updates[_it.col+'/'+_it.id+'/'+k]=_it.obj[k];
     });
   }
+  /* v353 - a visit list that has been waiting to be sent (changed without signal, or a save that
+     never confirmed) is topped up from the server first. This save can run the moment the signal
+     returns, before the listeners have said what others did meanwhile. If the server cannot be
+     asked, the record stays marked "not sent" and is tried again, like the office fields above. */
+  if(navigator.onLine){
+    const _unsent = _readPendingSync(), _bases = _readPendingBase();   /* nothing of THIS save is marked yet */
+    let _noAnswer = false;   /* one farmer without an answer: do not wait again for each of the others */
+    for(const k of Object.keys(updates)){
+      const m = /^(haatFarmers|convFarmers)\/([^\/]+)\/visits$/.exec(k);
+      if(!m || !Array.isArray(updates[k]) || !_unsent.has(m[1] + '/' + m[2])) continue;
+      const g = _noAnswer ? {ok:false} : await _serverValue(k);
+      if(!g.ok && !g.denied){
+        _noAnswer = true;
+        delete updates[k];
+        if(snap[m[1]]) delete snap[m[1]][m[2]];
+        _officeRetry.push([m[1], m[2]]);
+        continue;
+      }
+      const all = _withServerVisits(updates[k], g.val, _bases[m[1] + '/' + m[2]]);
+      if(all === updates[k]) continue;
+      updates[k] = sanitizeForFB(all);
+      const rec = (DB[m[1]] || []).find(r => r && r.id === m[2]);
+      if(rec) rec.visits = sanitizeForFB(all);
+    }
+  }
   /* v305e/j - changes-only mode: a farm-visit list about to be sent is checked against the
      server's own record first (_deltaVisitGuard), so a visit this computer was never sent (from
      an older app) is kept. WHAT to send was settled above, with no wait in front of it. Only
@@ -9502,6 +9589,10 @@ async function saveDB(silent){
     // Cleared ONLY on success: if the write threw, they stay registered so the
     // retry still bypasses the cap instead of silently falling back under it.
     Object.keys(updates).forEach(k=>{ if(updates[k]===null) _explicitDeletes.delete(k); });
+    /* v353 - server news that arrived before this confirmation but has not been merged yet (the
+       listeners wait up to a second for a burst) is merged now, while the unsent markers still
+       say which fields are this device's own */
+    if(_psTimer && dirty.length){ try{ _runLiveSnapshot(); }catch(e){ console.warn('[Sristi] merge before confirm:', e); } }
     _lastSnap=snap;
     /* v272c - the baseline is this device's own state again, so the
        substitution guard no longer applies. Left standing, a genuine field
@@ -11136,6 +11227,7 @@ async function persistFormsNow(farmerId, ms, kinds){
   if(!FB || !FB.ready || !navigator.onLine) return durable ? 'saved' : 'lost';
   const up = row ? _formsNodeUpdate(row.payload, row.kinds) : _formsNodeUpdate(_formsPayloadNow(farmerId), kinds);
   try{
+    if(up && up.verif && durable && !(await _keepReplacedSheet(farmerId, up.verif))) return 'saved';   /* v353 - the queue sends it */
     /* v306 - update() of this device's sheets only; nothing to send is already done */
     const g = await _fbWriteGuard(up ? fbRef('forms/'+farmerId).update(up) : Promise.resolve(), ms || 20000);
     if(g.timedOut) return durable ? 'saved' : 'lost';
@@ -11204,6 +11296,28 @@ function _queueTake(state){
 function _queueDrop(state, tok){ if(state.tok === tok) state.tok = null; }
 
 const _formFlushState = { tok: null };
+/* v353 - forms/<id>/verif holds one answer sheet. When the server's is a different one from
+   the sheet this device is about to send (another coordinator verified the same farmer while
+   this phone had no signal), it is copied to verifPast first, exactly where archivePastVerif puts
+   a sheet this device knew about. One small read per verification; the sheet itself is read only
+   when there is one to keep. false = could not be sure, so the row waits for the next beat. */
+function _sheetAt(v){ return (v && (v.submittedAt || v._submittedAt)) || null; }
+async function _keepReplacedSheet(id, mine){
+  let g = await _serverValue('forms/' + id + '/verif/submittedAt');
+  if(g.ok && !g.val) g = await _serverValue('forms/' + id + '/verif/_submittedAt');
+  if(!g.ok) return !!g.denied;
+  if(!g.val || g.val === _sheetAt(mine) || g.val === mine._replaces) return true;
+  const path = 'verifPast/' + id + '/' + String(g.val).replace(/[^0-9A-Za-z]/g, '').slice(0, 20);
+  const p = await _serverValue(path + '/submittedAt');
+  if(p.ok && p.val) return true;                           /* already kept */
+  const s = await _serverValue('forms/' + id + '/verif');
+  if(!s.ok) return !!s.denied;
+  if(!s.val || !_deltaVisitsOf(s.val.claims).length) return true;
+  try{
+    const w = await _fbWriteGuard(fbRef(path).set(s.val), _QUEUE_WRITE_MS);
+    return !w.timedOut;
+  }catch(e){ console.warn('[Sristi] could not keep the earlier answer sheet of', id, e); return true; }
+}
 async function flushFormWrites(){
   if(!FB || !FB.ready || !navigator.onLine) return;
   const _tok = _queueTake(_formFlushState); if(!_tok) return;
@@ -11214,6 +11328,7 @@ async function flushFormWrites(){
         /* v306 - the answer-sheet node takes an update() of this device's sheets only */
         const _node = !it.path || it.path === ('forms/' + it.farmerId);
         const _up = _node ? _formsNodeUpdate(it.payload, it.kinds) : null;
+        if(_up && _up.verif && !(await _keepReplacedSheet(it.farmerId, _up.verif))) continue;   /* v353 */
         const _w = !_node ? fbRef(it.path).set(it.payload)
                  : _up ? fbRef('forms/'+it.farmerId).update(_up) : Promise.resolve();
         const _g = await _fbWriteGuard(_w, _QUEUE_WRITE_MS);
@@ -11706,7 +11821,10 @@ async function flushOfflineWrites(){
              the replay queue never got it. Same signature, same rule. */
           if(patch.visits !== undefined && Array.isArray(patch.visits)){
             try{
-              const _g3 = await _fbWriteGuard(fbRef(it.col+'/'+it.id+'/visits').get(), _fbWriteWaitMs());
+              /* v353 - from the server itself; the SDK's answer only when that fails */
+              const _rv = await _serverValue(it.col+'/'+it.id+'/visits');
+              const _g3 = _rv.ok ? {value: {exists: () => _rv.val !== null && _rv.val !== undefined, val: () => _rv.val}}
+                                 : await _fbWriteGuard(fbRef(it.col+'/'+it.id+'/visits').get(), _fbWriteWaitMs());
               if(!_g3.timedOut && _g3.value && _g3.value.exists()){
                 const _srvRaw = _g3.value.val();
                 /* Firebase hands a sparse array back as an object - take values */
@@ -30957,6 +31075,7 @@ window.addEventListener('message',async ev=>{
       const enoughEvidence = true;
       // v11 — photos to upload queue, form text to forms/{id}.
       await extractPhotos(d.data, {program:'haat', farmerId: f.id});
+      d.data._replaces = _sheetAt((FORMS_CACHE[f.id] || {}).verif);   /* v353 */
       await archivePastVerif(f, (FORMS_CACHE[f.id] || {}).verif);   /* v247 */
       setForms(f.id, 'verif', d.data);
       /* v199 - RE-RESOLVE after the await; see the farm-verification-done
@@ -31860,6 +31979,7 @@ window.addEventListener('message',async ev=>{
         /* v247 - a FRESH verification replaces the sheet; keep the old one.
            Not on an edit: a correction is the same verification, and its
            before/after already lives in the verifEdits log with an undo. */
+        d._replaces = _sheetAt(_oldForm || (FORMS_CACHE[f.id] || {}).verif);   /* v353 - the sheet this device knew; see _keepReplacedSheet */
         if(!_edAtStart) await archivePastVerif(f, _oldForm || (FORMS_CACHE[f.id] || {}).verif);
         setForms(f.id, 'verif', d);
         /* v199 - RE-RESOLVE. extractPhotos is awaited and takes seconds on a

@@ -5838,6 +5838,7 @@ async function loadDB(){
         }
       }
       _mirrorArm();   /* v303c - DB now holds what was read */
+      _metaNoteAtOpen();   /* v353 */
       cacheLocal();
       /* v272 - NOT AWAITED. This is a one-time tidy-up of old form blobs, and
          it holds unguarded network calls that run before the live listener is
@@ -6952,6 +6953,21 @@ const META_LISTS = ['haats','crops','months','states','convParams','juths'];
    child (cloudinary) can be locked down in the rules without an FC's save of anything else
    here - the score framework, say - being refused along with it. */
 const SETTINGS_KEYS = ['cloudinary','phoneDeltaFcs','practices','scoreFramework','showSeededInStats'];
+/* v353 - the lists and settings as this device held them when the app opened. Until the first
+   server copy has arrived there is nothing in _metaSeenFromServer to compare with, and a save
+   made in those first seconds sent this device's saved (possibly days old) lists along. Now a
+   list nobody changed here since opening is left out; one that was changed still goes. After
+   the first server copy nothing is different. */
+const _metaAtOpen = {};
+function _metaNoteAtOpen(){
+  try{
+    META_LISTS.forEach(function(k){ _metaAtOpen[k] = _stableJson(DB[k]); });
+    SETTINGS_KEYS.forEach(function(k){ _metaAtOpen['settings_'+k] = _stableJson((DB.settings||{})[k]); });
+  }catch(e){}
+}
+function _metaUnchangedSinceOpen(key, j){
+  return !_firstSnapshotMerged && j !== undefined && _metaAtOpen[key] === j;
+}
 /* v222 - key-SORTED serialisation. Both baselines below compare what we hold
    against what the server reported, and plain JSON.stringify is key-order
    sensitive: Firebase hands objects back in whatever order they arrived on the
@@ -9347,6 +9363,7 @@ async function saveDB(silent){
     const j = _stableJson(DB[k]);
     /* undefined means it could not be serialised for comparison - write it. */
     if(j !== undefined && _metaSeenFromServer[k] === j) return;
+    if(_metaUnchangedSinceOpen(k, j)) return;   /* v353 */
     updates['meta/'+k] = sanitizeForFB(DB[k]);
   });
   /* security fix 13 - one settings key at a time, same reasoning as META_LISTS just above:
@@ -9366,6 +9383,7 @@ async function saveDB(silent){
       }
       const j = _stableJson(v);
       if(j !== undefined && _metaSeenFromServer['settings_'+k] === j) return;
+      if(_metaUnchangedSinceOpen('settings_'+k, j)) return;   /* v353 */
       updates['meta/settings/'+k] = sanitizeForFB(v);
     });
   })();

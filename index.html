@@ -8501,6 +8501,7 @@ function _processLiveSnapshot(){
     const _cloudBefore = {};
     try{ SYNC_COLS.forEach(col => { _cloudBefore[col] = (cloud[col]||[]).slice(); }); }catch(e){}
     if(_changed){
+      const _substBefore = new Set(_baselineSubstituted);   /* v353 */
       _baselineSubstituted.clear();   /* v272b - rebuilt by the merge below */
       /* v337 - records with a change this device has not sent yet, and the copy from before it
          (see _withPendingChanges). Read once per merge; nearly always empty. */
@@ -8531,12 +8532,12 @@ function _processLiveSnapshot(){
               _withMine.add(_k); return localById[rec.id];
             }
           }
-          /* v353 - the first server copy of this opening, and a record that was saved a moment before
-             it came. What this device held when that save was made is the base: only what was changed
-             here since then stays, everything else is the server's. */
-          if(!_firstSnapshotMerged && localById[rec.id] && isLocallyProtected(col, rec.id)){
+          /* v353 - a shielded record that is already sent, or is being changed right now. What this
+             device last sent or received is the base: what was changed here since then stays,
+             everything else is the server's. */
+          if(localById[rec.id] && isLocallyProtected(col, rec.id)){
             const _k = col + '/' + rec.id, _b = _lastSnap && _lastSnap[col] && _lastSnap[col][rec.id];
-            if(typeof _b === 'string' && _refreshUnsentInPlace(_b, localById[rec.id], rec)){ _withMine.add(_k); return localById[rec.id]; }
+            if(typeof _b === 'string' && !_substBefore.has(_k) && _refreshUnsentInPlace(_b, localById[rec.id], rec)){ _withMine.add(_k); return localById[rec.id]; }
           }
           if(isLocallyProtected(col, rec.id) && localById[rec.id]){
             /* v310d - only a copy that really differs from the server's: a just-saved record whose
@@ -8550,7 +8551,8 @@ function _processLiveSnapshot(){
           /* v337 - the server's copy, with this device's unsent changes put back on top */
           if(_pb){
             const _k = col + '/' + rec.id, _b = _pb[_k];
-            if(typeof _b === 'string' && _b !== '' && _pend.has(_k) && localById[rec.id]){
+            /* v353 - also one created on this device ('') whose first part is on the server already */
+            if(typeof _b === 'string' && _pend.has(_k) && localById[rec.id]){
               const _m = _withPendingChanges(_b, localById[rec.id], rec);
               if(_m){ _withMine.add(_k); return _m; }
             }
@@ -8896,6 +8898,7 @@ function _withPendingChanges(baseStr, local, server){
     if(k === '_u' || k === 'id' || k === '_localTouchAt' || FORM_FIELDS.indexOf(k) >= 0) return;
     if(_stableJson(loc[k]) === _stableJson(base[k])) return;      /* this device did not change it */
     if(part && (!(k in loc) || _isFilledIn(k, loc[k]))) return;    /* v353 - not known here, so not changed here */
+    if(!baseStr && k in out && (loc[k] === null || loc[k] === '' || (Array.isArray(loc[k]) && !loc[k].length))) return;   /* v353 - created here: a blank is not a change */
     if(k === 'visits' && Array.isArray(loc[k])) loc[k] = _withServerVisits(loc[k], server[k], baseStr);   /* v353 - never without the visits others added */
     if(k in loc){ if(_stableJson(out[k]) !== _stableJson(loc[k])){ out[k] = loc[k]; n++; } }
     else if(k in out){ delete out[k]; n++; }                        /* this device removed it */
@@ -9148,10 +9151,22 @@ async function _serverValue(path){
     } finally { clearTimeout(timer); }
   }catch(e){ return {ok:false}; }
 }
+/* v353 - the same visit in two copies: a photo that already has its address in the other copy is
+   not "still to come" any more. `others` may be the server's list or this device's current one. */
+function _photosToCome(v){ try{ return (JSON.stringify(v).match(/"pending":true/g) || []).length; }catch(e){ return 0; } }
+function _withPhotoAddresses(list, others){
+  if(!Array.isArray(list)) return list;
+  const sig = v => _deltaVisitSig(v) + '|' + (v && v.recordedAt || ''), o = new Map();
+  _deltaVisitsOf(others).forEach(v => { if(v) o.set(sig(v), v); });
+  let hit = false;
+  const out = list.map(v => { const n = v && _photosToCome(v), b = n ? o.get(sig(v)) : null; if(!b || _photosToCome(b) >= n) return v; hit = true; return b; });
+  return hit ? out : list;
+}
 /* v353 - add to an outgoing visit list the visits the server has and this device never knew:
    not in the list, and not in the copy from before this device's change (one that was there and
    is not in the list any more was corrected here). */
 function _withServerVisits(list, serverVisits, baseStr){
+  list = _withPhotoAddresses(list, serverVisits);
   let base = [];
   try{ if(baseStr) base = _deltaVisitsOf(JSON.parse(baseStr).visits); }catch(e){}
   const known = new Set(base.concat(list || []).map(_deltaVisitSig));
@@ -9254,6 +9269,7 @@ async function saveDB(silent){
      is merged, the copy from before the change (v337) is its baseline, so only what this device
      changed is sent. */
   const _waiting = _readPendingSync(), _waitBase = _waiting.size ? _readPendingBase() : {};
+  const _snapAtStart = _lastSnap;   /* v353 - see "merged while this save was under way" below */
   const _settled = [];   /* v353 - marked "not sent", yet equal to the server's copy: its confirmation was late */
   SYNC_COLS.forEach(col=>{
     const cur=arrToMap(DB[col]||[]);
@@ -9607,6 +9623,13 @@ async function saveDB(silent){
     /* v216 - guarded. This await used to hang for the whole page load with no
        signal, so every caller that depended on its return value - above all
        the verification handler's durable fallback - never ran. */
+    /* v353 - the visit lists above were put together before the server was asked: a photo's address
+       that came in since goes along (no await before the write) */
+    Object.keys(updates).forEach(k => {
+      const m = Array.isArray(updates[k]) && /^(haatFarmers|convFarmers)\/([^\/]+)\/visits$/.exec(k);
+      const r = m && (DB[m[1]] || []).find(x => x && x.id === m[2]);
+      if(r) updates[k] = sanitizeForFB(_withPhotoAddresses(updates[k], r.visits));
+    });
     try{ _deltaGuardedWrites.add(updates); }catch(e){}   /* v305i - already checked above by the saveDB visit guard */
     const _g = await _fbWriteGuard(fbRef('').update(updates), _fbWriteWaitMs());
     if(_g.timedOut){
@@ -9626,6 +9649,12 @@ async function saveDB(silent){
        listeners wait up to a second for a burst) is merged now, while the unsent markers still
        say which fields are this device's own */
     if(_psTimer && dirty.length){ try{ _runLiveSnapshot(); }catch(e){ console.warn('[Sristi] merge before confirm:', e); } }
+    /* v353 - merged while this save was under way: the server's newer copy stays the baseline of
+       those records, so what others saved meanwhile is not sent back to the server */
+    if(_lastSnap && _snapAtStart && _lastSnap !== _snapAtStart) SYNC_COLS.forEach(c => {
+      const n = _lastSnap[c], o = _snapAtStart[c] || {};
+      if(n && snap[c]) Object.keys(n).forEach(i => { if(n[i] !== o[i] && !_baselineSubstituted.has(c + '/' + i)) snap[c][i] = n[i]; });
+    });
     /* v353 - a settled record that no longer equals the server's copy (the earlier save was refused
        after all) stays marked and is sent again */
     _settled.forEach(([c,i]) => {
@@ -10115,6 +10144,8 @@ window._runPendingReload = function(){
        A deadline rather than a flag, so a thrown exception cannot wedge the
        update off for the rest of the session. */
     if(Date.now() < (window._verifBusyUntil || 0)){ window._runPendingReload(); return; }
+    /* v353 - and while photos are on their way: the page stays until they have arrived */
+    if(_photoFlushBusy && (Date.now() - _photoFlushAt) < _PHOTO_FLUSH_STALE_MS){ window._runPendingReload(); return; }
     try{ if(typeof pendingSyncCount === 'function' && pendingSyncCount() > 0){ window._runPendingReload(); return; } }catch(e){}
     window._pendingSwReload = false;
     window.location.reload();
@@ -11866,13 +11897,6 @@ async function flushOfflineWrites(){
              saveDB has carried this union since v126 (the ~110 lost farmers);
              the replay queue never got it. Same signature, same rule. */
           if(patch.visits !== undefined && Array.isArray(patch.visits)){
-            /* v353 - the row was made when the visit was submitted; a photo of it may have been
-               uploaded since. The same visit as this device holds it now has the photo's address. */
-            try{
-              const _k = v => [v&&v.date, v&&v.fc, v&&v.score, v&&v.notes, v&&v.recordedAt].join('|');
-              const _here = new Map((((DB && DB[it.col]) || []).find(r => r && r.id === it.id) || {visits: []}).visits.map(v => [_k(v), v]));
-              patch.visits = patch.visits.map(v => (v && v.recordedAt && _here.has(_k(v))) ? sanitizeForFB(_here.get(_k(v))) : v);
-            }catch(e){}
             try{
               /* v353 - from the server itself; the SDK's answer only when that fails */
               const _rv = await _serverValue(it.col+'/'+it.id+'/visits');
@@ -11883,6 +11907,7 @@ async function flushOfflineWrites(){
                 /* Firebase hands a sparse array back as an object - take values */
                 const _srv = Array.isArray(_srvRaw) ? _srvRaw : Object.values(_srvRaw || {});
                 const _sig = v => [v&&v.date, v&&v.fc, v&&v.score, v&&v.notes, v&&v.recordedAt].join('|');
+                patch.visits = _withPhotoAddresses(patch.visits, _srv);   /* v353 */
                 const _have = new Set(patch.visits.map(_sig));
                 /* v273 - a visit this device EDITED is not a visit it has never
                    seen. The signature is built from date, fc, score, notes and
@@ -11929,6 +11954,12 @@ async function flushOfflineWrites(){
                      + 'replaying the field work only, leaving the decision alone.');
         }
         if(Object.keys(patch).length){
+          /* v353 - the row was made when the visit was submitted; a photo of it may have been
+             uploaded since: this device's current copy has the address (no await before the write) */
+          if(Array.isArray(patch.visits)) try{
+            const _now = ((DB && DB[it.col]) || []).find(r => r && r.id === it.id);
+            if(_now) patch.visits = sanitizeForFB(_withPhotoAddresses(patch.visits, _now.visits));
+          }catch(e){}
           const _g2 = await _fbWriteGuard(fbRef(it.col+'/'+it.id).update(patch), _QUEUE_WRITE_MS);
           if(_g2.timedOut){ console.warn('[Sristi] offline record write timed out (kept for retry):', it.key); continue; }
         }

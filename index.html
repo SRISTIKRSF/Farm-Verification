@@ -10643,6 +10643,16 @@ function replacePhotoById(obj, photoId, repl){
   })(obj);
   return hit;
 }
+/* v353 - the copy of the sheet stored on this phone gets the address too (read and written in one
+   step). It kept "to come", and the next edit of the sheet after a restart sent that over the
+   address on the server. */
+function _storedSheetPhotoUrl(farmerId, photoId, repl){
+  return idbOpen().then(db => new Promise(res => {
+    const tx = db.transaction('forms', 'readwrite'), st = tx.objectStore('forms'), rq = st.get(farmerId);
+    rq.onsuccess = () => { const c = rq.result; try{ if(c && [c.enrol, c.verif].filter(x => x && replacePhotoById(x, photoId, repl)).length) st.put(c); }catch(e){} };
+    tx.oncomplete = tx.onerror = tx.onabort = () => res();
+  })).catch(() => {});
+}
 function applyPhotoUrl(it, repl){
   /* v335 (Phase 5) - on the public form the answer sheet is the farmer's to CREATE, not to
      rewrite. Each uploaded photo's address goes to its own create-only spot instead,
@@ -10665,7 +10675,7 @@ function applyPhotoUrl(it, repl){
   if(fc){
     const _kinds = [];   /* v306 - only the sheet(s) the photo is in */
     ['enrol','verif'].forEach(kind => { if(fc[kind] && replacePhotoById(fc[kind], it.photoId, repl)){ formTouched = true; _kinds.push(kind); } });
-    if(formTouched) persistForms(it.farmerId, _kinds);
+    if(formTouched){ persistForms(it.farmerId, _kinds); _storedSheetPhotoUrl(it.farmerId, it.photoId, repl); }   /* v353 - and the stored copy */
   }
   if(recTouched) saveDB(true);
   else if(formTouched) cacheLocal();
@@ -10854,6 +10864,23 @@ function _formHasOpenPhotos(o){
   })(o);
   return open;
 }
+/* v353 - the server's copy of a sheet can be older than this device's by one photo: the upload
+   finished and its address was written here while the download was under way. Taking the server's
+   copy as it was wiped that address, the next save sent "to come" again, and the photo's own row was
+   already gone. Only a photo with no address in the fresh copy is filled in. */
+function _keepPhotoUrls(fresh, mine){
+  try{
+    if(!fresh || !mine || fresh === mine || !_formHasOpenPhotos(fresh)) return fresh;
+    const seen = new WeakSet();
+    (function walk(x){
+      if(!x || typeof x !== 'object' || seen.has(x)) return;
+      seen.add(x);
+      if(x.photoId){ if(x.url) replacePhotoById(fresh, x.photoId, x); return; }
+      (Array.isArray(x) ? x : Object.values(x)).forEach(walk);
+    })(mine);
+  }catch(e){ console.warn('[Sristi] v353 - photo addresses:', e); }
+  return fresh;
+}
 async function _mergeFormPhotos(farmerId, fc){
   try{
     if(typeof PUBLIC_MODE !== 'undefined' && PUBLIC_MODE && !SESSION) return false;
@@ -10939,8 +10966,9 @@ async function loadForms(farmerId){
       const snap = _fg.value;
       if(snap.exists()){
         const v = snap.val() || {};
-        if(v.enrol) fc.enrol = v.enrol;
-        if(v.verif) fc.verif = v.verif;
+        /* v353 - a photo's address written here while this download was on its way stays */
+        if(v.enrol) fc.enrol = _keepPhotoUrls(v.enrol, fc.enrol);
+        if(v.verif) fc.verif = _keepPhotoUrls(v.verif, fc.verif);
         /* v215 - take the revision from the NODE WE JUST READ, never from the
            farmer record. If the record's bump reached this device before the
            form write landed, the two disagree and we simply fetch again next
@@ -11303,6 +11331,7 @@ async function persistFormsNow(farmerId, ms, kinds){
   const up = row ? _formsNodeUpdate(row.payload, row.kinds) : _formsNodeUpdate(_formsPayloadNow(farmerId), kinds);
   try{
     if(up && up.verif && durable && !(await _keepReplacedSheet(farmerId, up.verif))) return 'saved';   /* v353 - the queue sends it */
+    if(up && durable && !(await _sheetPhotosFromServer(farmerId, up))) return 'saved';   /* v353 */
     /* v306 - update() of this device's sheets only; nothing to send is already done */
     const g = await _fbWriteGuard(up ? fbRef('forms/'+farmerId).update(up) : Promise.resolve(), ms || 20000);
     if(g.timedOut) return durable ? 'saved' : 'lost';
@@ -11393,6 +11422,28 @@ async function _keepReplacedSheet(id, mine){
     return !w.timedOut;
   }catch(e){ console.warn('[Sristi] could not keep the earlier answer sheet of', id, e); return true; }
 }
+/* v353 - a sheet about to be sent says "to come" for a photo this phone no longer holds: the address
+   is then already on the server (this phone's copy is an old one), and is put in before sending.
+   No extra read in the ordinary case, where the photo is still waiting here. false = could not ask,
+   so the row waits for the next beat. */
+async function _sheetPhotosFromServer(id, up){
+  if(!up || (typeof PUBLIC_MODE !== 'undefined' && PUBLIC_MODE && !SESSION)) return true;
+  for(const k of _FORM_KINDS){
+    if(!up[k] || !_formHasOpenPhotos(up[k])) continue;
+    const here = new Set((await idbKeys('photoQueue').catch(() => [])).map(String)), open = [], seen = new WeakSet();
+    (function walk(x){
+      if(!x || typeof x !== 'object' || seen.has(x)) return;
+      seen.add(x);
+      if(x.photoId){ if(!x.url) open.push(String(x.photoId)); return; }
+      (Array.isArray(x) ? x : Object.values(x)).forEach(walk);
+    })(up[k]);
+    if(open.every(p => here.has(p))) continue;
+    const s = await _serverValue('forms/' + id + '/' + k);
+    if(!s.ok){ if(s.denied) continue; return false; }
+    _keepPhotoUrls(up[k], s.val);
+  }
+  return true;
+}
 async function flushFormWrites(){
   if(!FB || !FB.ready || !navigator.onLine) return;
   const _tok = _queueTake(_formFlushState); if(!_tok) return;
@@ -11404,6 +11455,7 @@ async function flushFormWrites(){
         const _node = !it.path || it.path === ('forms/' + it.farmerId);
         const _up = _node ? _formsNodeUpdate(it.payload, it.kinds) : null;
         if(_up && _up.verif && !(await _keepReplacedSheet(it.farmerId, _up.verif))) continue;   /* v353 */
+        if(_up && !(await _sheetPhotosFromServer(it.farmerId, _up))) continue;   /* v353 */
         const _w = !_node ? fbRef(it.path).set(it.payload)
                  : _up ? fbRef('forms/'+it.farmerId).update(_up) : Promise.resolve();
         const _g = await _fbWriteGuard(_w, _QUEUE_WRITE_MS);

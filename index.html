@@ -8531,6 +8531,13 @@ function _processLiveSnapshot(){
               _withMine.add(_k); return localById[rec.id];
             }
           }
+          /* v353 - the first server copy of this opening, and a record that was saved a moment before
+             it came. What this device held when that save was made is the base: only what was changed
+             here since then stays, everything else is the server's. */
+          if(!_firstSnapshotMerged && localById[rec.id] && isLocallyProtected(col, rec.id)){
+            const _k = col + '/' + rec.id, _b = _lastSnap && _lastSnap[col] && _lastSnap[col][rec.id];
+            if(typeof _b === 'string' && _refreshUnsentInPlace(_b, localById[rec.id], rec)){ _withMine.add(_k); return localById[rec.id]; }
+          }
           if(isLocallyProtected(col, rec.id) && localById[rec.id]){
             /* v310d - only a copy that really differs from the server's: a just-saved record whose
                echo is back is NOT substituted, or the next save would skip its field removals */
@@ -8867,16 +8874,28 @@ function _dropPendingBases(keys){
   keys.forEach(k => { if(k in o){ delete o[k]; n++; } });
   if(n) _writePendingBase(o);
 }
+/* v353 - an incomplete copy of a farmer on this device (the signal went away between sending an edit
+   and its confirmation) has no name, while the copy from before the change has one. A field missing
+   there is not a removal, and what normaliseDB fills in for a missing field (_isFilledIn) is not an
+   edit. The stage of a visit travels with the visit's own row. */
+function _isPartCopy(local, base){ return !!(base && base.name && local && !local.name); }
+function _isFilledIn(k, v){
+  if(v === null || v === undefined || v === '' || (Array.isArray(v) && !v.length)) return true;
+  if(k === 'stage' || k === 'status' || k === 'active' || k === 'chemFreeFlag') return true;
+  return k === 'practices' && typeof v === 'object' && Object.keys(v).every(p => v[p] && v[p].status === 'not_started');
+}
 /* The server's record with this device's unsent changes put back on top. null = nothing to add. */
 function _withPendingChanges(baseStr, local, server){
   let base, loc;
   try{ base = baseStr ? JSON.parse(baseStr) : {}; loc = JSON.parse(JSON.stringify(_stripEphemeral(local))); }catch(e){ return null; }
   if(!base || typeof base !== 'object' || !loc || typeof loc !== 'object' || !server || typeof server !== 'object') return null;
   const out = Object.assign({}, server);
+  const part = _isPartCopy(loc, base);   /* v353 */
   let n = 0;
   new Set(Object.keys(loc).concat(Object.keys(base))).forEach(k => {
     if(k === '_u' || k === 'id' || k === '_localTouchAt' || FORM_FIELDS.indexOf(k) >= 0) return;
     if(_stableJson(loc[k]) === _stableJson(base[k])) return;      /* this device did not change it */
+    if(part && (!(k in loc) || _isFilledIn(k, loc[k]))) return;    /* v353 - not known here, so not changed here */
     if(k === 'visits' && Array.isArray(loc[k])) loc[k] = _withServerVisits(loc[k], server[k], baseStr);   /* v353 - never without the visits others added */
     if(k in loc){ if(_stableJson(out[k]) !== _stableJson(loc[k])){ out[k] = loc[k]; n++; } }
     else if(k in out){ delete out[k]; n++; }                        /* this device removed it */
@@ -9231,6 +9250,11 @@ async function saveDB(silent){
     console.warn('[Sristi] v126 — refused to push a record with missing farm visits; restored from the server copy:', _repaired);
     try{ logActivity('alert','⚠ Restored '+_repaired.length+' farm visit record'+(_repaired.length===1?'':'s')+' that this device was about to overwrite. Nothing was lost.'); }catch(e){}
   }
+  /* v353 - a change that was already waiting when the app was opened: until the first server copy
+     is merged, the copy from before the change (v337) is its baseline, so only what this device
+     changed is sent. */
+  const _waiting = _readPendingSync(), _waitBase = _waiting.size ? _readPendingBase() : {};
+  const _settled = [];   /* v353 - marked "not sent", yet equal to the server's copy: its confirmation was late */
   SYNC_COLS.forEach(col=>{
     const cur=arrToMap(DB[col]||[]);
     const prev=(_lastSnap&&_lastSnap[col])||{};
@@ -9239,7 +9263,7 @@ async function saveDB(silent){
     Object.keys(cur).forEach(id=>{
       const s=JSON.stringify(cur[id]);
       sc[id]=s;
-      if(prev[id]===s) return;
+      if(prev[id]===s){ if(_waiting.has(col+'/'+id)) _settled.push([col,id]); return; }   /* v353 */
       /* v218b - express the change as FIELDS, not as a whole node.
          `updates['haatFarmers/'+id] = rec` replaces the entire node, so any
          field this device happens to hold an old value for is overwritten -
@@ -9247,7 +9271,13 @@ async function saveDB(silent){
          coordinator's device minutes later. */
       const curObj = JSON.parse(s);          // deep copy with undefined stripped
       let prevObj = null;
-      if(prev[id] !== undefined){ try{ prevObj = JSON.parse(prev[id]); }catch(e){ prevObj = null; } }
+      const _prevText = prev[id] !== undefined ? prev[id] : _waitBase[col+'/'+id];   /* v353 */
+      if(_prevText){ try{ prevObj = JSON.parse(_prevText); }catch(e){ prevObj = null; } }
+      /* v353 - an incomplete copy is not sent; the next server copy completes it, then its change goes */
+      if((col==='haatFarmers'||col==='convFarmers') && _isPartCopy(curObj, prevObj)){
+        if(prev[id] !== undefined) sc[id] = prev[id]; else delete sc[id];
+        return;
+      }
       /* Firebase paths cannot contain . # $ [ ] / - if any key would build an
          illegal path, fall back to the old whole-node write rather than
          silently dropping the field. */
@@ -9548,6 +9578,9 @@ async function saveDB(silent){
       _basePersistSoon();
     }
   }
+  /* v353 - writes are confirmed in order, so when this save is confirmed the earlier ones have been
+     answered too: the marks of the settled records go with it (never on an empty save) */
+  if(_settled.length && Object.keys(updates).length) dirty.push(..._settled);
   // shield in-flight records so the Firebase echo can't revert them mid-write
   dirty.forEach(([col,id])=>markLocalTouch(col,id));
   // v(scale-audit) — mark BEFORE the write attempt, not after: Firebase's
@@ -9593,6 +9626,14 @@ async function saveDB(silent){
        listeners wait up to a second for a burst) is merged now, while the unsent markers still
        say which fields are this device's own */
     if(_psTimer && dirty.length){ try{ _runLiveSnapshot(); }catch(e){ console.warn('[Sristi] merge before confirm:', e); } }
+    /* v353 - a settled record that no longer equals the server's copy (the earlier save was refused
+       after all) stays marked and is sent again */
+    _settled.forEach(([c,i]) => {
+      const t = _lastSnap && _lastSnap[c] && _lastSnap[c][i];
+      if(!snap[c] || t === snap[c][i]) return;
+      if(t === undefined) delete snap[c][i]; else snap[c][i] = t;
+      _officeRetry.push([c,i]);
+    });
     _lastSnap=snap;
     /* v272c - the baseline is this device's own state again, so the
        substitution guard no longer applies. Left standing, a genuine field
@@ -11490,13 +11531,16 @@ const _offlineWritesState = { tok: null };
    told, in words, could never come back. Ids are uid()'d (timestamp+random) and never reused,
    so a tombstone's mere existence is final proof - no restore/undelete feature exists anywhere
    in this app. _isTombstoned is the one check every one of those write sites now makes first. */
-async function _isTombstoned(col, id){
+async function _tombState(col, id){   /* v353 - true, false, or null when the server could not be asked */
   try{
-    if(!(FB && FB.ready)) return true;   // cannot confirm either way - the safe answer is "held"
+    if(!(FB && FB.ready)) return null;
     const g = await _fbWriteGuard(fbRef(_TOMB_NODE + '/' + col + '/' + id).get(), 8000);
-    if(g.timedOut) return true;
+    if(g.timedOut) return null;
     return !!(g.value && g.value.exists());
-  }catch(e){ return true; }
+  }catch(e){ return null; }
+}
+async function _isTombstoned(col, id){
+  return (await _tombState(col, id)) !== false;   // cannot confirm either way - the safe answer is "held"
 }
 /* Never silently drop a write this device could not deliver - move it where the office can
    see it was held, and why, instead of retrying forever against something that can never
@@ -11773,7 +11817,9 @@ async function flushOfflineWrites(){
            this queued write would .update() a now-missing path back into existence. Checked
            before the decisionAt reads below, since there is no point doing that work on a
            write that is about to be held anyway. */
-        if(await _isTombstoned(it.col, it.id)){
+        const _tomb = await _tombState(it.col, it.id);
+        if(_tomb === null){ console.warn('[Sristi] v353 - could not ask the server (kept for retry):', it.key); continue; }
+        if(_tomb){
           console.warn('[Sristi] security fix 17 (NV-28) - held a queued write for a permanently deleted farmer:', it.key);
           await _holdTombstonedWrite(it);
           continue;
@@ -11820,6 +11866,13 @@ async function flushOfflineWrites(){
              saveDB has carried this union since v126 (the ~110 lost farmers);
              the replay queue never got it. Same signature, same rule. */
           if(patch.visits !== undefined && Array.isArray(patch.visits)){
+            /* v353 - the row was made when the visit was submitted; a photo of it may have been
+               uploaded since. The same visit as this device holds it now has the photo's address. */
+            try{
+              const _k = v => [v&&v.date, v&&v.fc, v&&v.score, v&&v.notes, v&&v.recordedAt].join('|');
+              const _here = new Map((((DB && DB[it.col]) || []).find(r => r && r.id === it.id) || {visits: []}).visits.map(v => [_k(v), v]));
+              patch.visits = patch.visits.map(v => (v && v.recordedAt && _here.has(_k(v))) ? sanitizeForFB(_here.get(_k(v))) : v);
+            }catch(e){}
             try{
               /* v353 - from the server itself; the SDK's answer only when that fails */
               const _rv = await _serverValue(it.col+'/'+it.id+'/visits');
@@ -11862,6 +11915,12 @@ async function flushOfflineWrites(){
              update, never a set: fields this device never knew about survive. */
           patch = Object.assign({}, it.rec);
           patch.id = it.id;   /* v335 (Phase 5) - was deleted; a re-sent NEW record needs it */
+          /* v353 - this row was made when the farmer was enrolled. If the server already has the
+             farmer (the ordinary save was faster), only what is missing there is added. */
+          if(!it.pub && !(typeof PUBLIC_MODE !== 'undefined' && PUBLIC_MODE)){
+            const _has = await _serverFarmerKeys(it.col, it.id);
+            if(_has && !_isBareFarmerKeys(_has)) Object.keys(patch).forEach(k => { if(k !== 'id' && Object.prototype.hasOwnProperty.call(_has, k)) delete patch[k]; });
+          }
           it._fnoCand = true;
         }
         if(_officeRuledLater){

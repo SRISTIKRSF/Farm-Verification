@@ -9466,7 +9466,10 @@ async function saveDB(silent){
      Compared against what the server last reported, not against the last thing
      this device sent, so a device that never edits a list never writes it and
      therefore cannot push its own stale copy over someone else's edit. */
-  META_LISTS.forEach(function(k){
+  /* v353 - lists and settings belong to the office and the coordinators: a mobilizer's save carries
+     only the farmers and visits (the month list grows by itself on the first of a month) */
+  const _ownLists = !(typeof SESSION !== 'undefined' && SESSION && SESSION.role === 'mobilizer');
+  if(_ownLists) META_LISTS.forEach(function(k){
     if(DB[k] === undefined) return;
     const j = _stableJson(DB[k]);
     /* undefined means it could not be serialised for comparison - write it. */
@@ -9480,7 +9483,7 @@ async function saveDB(silent){
      anything else here (the score framework, say) would have had to pass that admin-only
      check too and be refused whole, data included. A key an FC never touches (cloudinary)
      is now never even part of their write. */
-  (function(){
+  if(_ownLists) (function(){
     const s = DB.settings||{};
     SETTINGS_KEYS.forEach(function(k){
       const v = s[k];

@@ -10796,12 +10796,22 @@ const FORMS_CACHE = Object.create(null);   // farmerId -> {enrol, verif, _attemp
    so a record whose id is "__proto__" (anonymous create - rules only check id+name exist)
    can no longer make FORMS_CACHE[farmerId] resolve to Object.prototype itself and have every
    write below land on it as a real, enumerable property, visible to every other farmer. */
+/* v353 - the sheets this page put on a record itself. migrateLegacyData looks for records that
+   still CARRY their sheet from before v11; a coordinator's phone downloads a few sheets at every
+   opening and hangs them on their records, the sweep took those for old ones, and sent them back
+   whole - over what the office or another coordinator had written meanwhile. A sheet that was
+   already on the record (adopted by loadForms) is not marked, so a true old record still moves. */
+const _FORMS_HUNG = new WeakSet();
 function _attachFormsToRecord(farmerId){
   const fc = FORMS_CACHE[farmerId]; if(!fc) return;
   const rec = (DB && DB.haatFarmers || []).find(x => x.id === farmerId);
   if(!rec) return;
-  if(fc.enrol) rec.enrollmentFormFull   = fc.enrol;
-  if(fc.verif) rec.verificationFormFull = fc.verif;
+  const hang = (key, sheet) => {
+    if(rec[key] !== sheet && typeof sheet === 'object') _FORMS_HUNG.add(sheet);
+    rec[key] = sheet;
+  };
+  if(fc.enrol) hang('enrollmentFormFull', fc.enrol);
+  if(fc.verif) hang('verificationFormFull', fc.verif);
 }
 /* v215 - is the copy already on this phone still the right one?
 
@@ -11527,7 +11537,9 @@ async function migrateLegacyData(){
   let movedForms = 0, queuedPhotos = 0, farmerErrors = 0;
   try{
     for(const f of (DB.haatFarmers||[])){
-      if(f.enrollmentFormFull || f.verificationFormFull){
+      const oldKinds = [f.enrollmentFormFull && !_FORMS_HUNG.has(f.enrollmentFormFull) && 'enrol',
+                        f.verificationFormFull && !_FORMS_HUNG.has(f.verificationFormFull) && 'verif'].filter(Boolean);   /* v353 */
+      if(oldKinds.length){
         // Per-farmer guard: one bad record must not abort the rest of the sweep.
         try{
           FORMS_CACHE[f.id] = FORMS_CACHE[f.id] || {};
@@ -11546,7 +11558,7 @@ async function migrateLegacyData(){
             if(FORMS_CACHE[f.id].verif) queuedPhotos += await extractPhotos(FORMS_CACHE[f.id].verif, {program:'haat', farmerId:f.id});
           }
           idbPut('forms', {farmerId:f.id, enrol:FORMS_CACHE[f.id].enrol||null, verif:FORMS_CACHE[f.id].verif||null}).catch(()=>{});
-          persistForms(f.id);
+          persistForms(f.id, oldKinds);
           // v18c — also delete the blobs FROM the farmer RTDB record so future
           // downloads don't re-inflate with 10MB+ of base64 form data.
           if(FB && FB.ready){

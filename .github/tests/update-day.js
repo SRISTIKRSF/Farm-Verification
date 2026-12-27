@@ -1,5 +1,5 @@
-// A coordinator's phone with a full day of waiting work takes the new version. MODE=online | offline | weak
-const h=require('./harness.js'),{S}=h,D=require('./day.js'),sleep=h.sleep;const M=process.env.MODE||'online',V0='prev',NV='next',TO=h.ver(NV);
+// A coordinator's phone with a full day of waiting work takes the new version. MODE=online | offline | weak   FROM=next: the new version does the whole day itself
+const h=require('./harness.js'),{S}=h,D=require('./day.js'),sleep=h.sleep;const M=process.env.MODE||'online',V0=process.env.FROM||'prev',NV='next',TO=h.ver(NV);
 h.run(async()=>{ await h.startEmu(D.seed());
  const a=await h.device('fcA',S.U.fc1,{keep:true,app:V0}); a.cloudDelay=+process.env.CD||0; await a.open(); await a.ready(); await a.ev(()=>prefetchFcForms()); for(const i of ['HF00005','HF00020','HF00015','HF00025'])await a.ev(i=>loadForms(i),i); await sleep(1500);
  console.log(h.clock(),'gave up',JSON.stringify(await D.gaveUp(a)));

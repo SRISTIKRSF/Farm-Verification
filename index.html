@@ -5355,7 +5355,7 @@ async function fnoHandoverWrite(f, sent){
 }
 /* FARMERNO-HANDOVER-END */
 /* ============ STATE & STORAGE ============ */
-const APP_VERSION = 'v353';
+const APP_VERSION = 'v354';
 const STORE_KEY='sristi_haat_v2_real';
 let DB=null, ROUTE='dashboard', SORT={col:'_sortTs',dir:-1};
 const FILTERS={haat:{},conv:{},fcs:{}};
@@ -11351,8 +11351,7 @@ async function persistFormsNow(farmerId, ms, kinds){
        that would discard the newer answers. Same rule as fix #41 in
        flushFormWrites. */
     if(durable){
-      const cur = await idbGet('formWrites', farmerId).catch(()=>null);
-      if(cur && cur.at === _at) await idbDel('formWrites', farmerId).catch(()=>{});
+      await _idbDelSent('formWrites', {key: farmerId, at: _at}).catch(()=>{});   /* v354 */
     }
     updateUnsentCounts();
     return 'sent';
@@ -11454,6 +11453,20 @@ async function _sheetPhotosFromServer(id, up){
   }
   return true;
 }
+/* v354 - take a sent row off a queue only if it is still the row that was sent. Read and delete
+   in ONE step: a newer row stored between the two would have gone with it, unsent. */
+function _idbDelSent(store, sent){
+  return idbOpen().then(db => new Promise((res, rej) => {
+    const tx = db.transaction(store, 'readwrite'), st = tx.objectStore(store), rq = st.get(sent.key);
+    let gone = false;
+    rq.onsuccess = () => {
+      const c = rq.result;
+      if(c && c.at === sent.at && (sent.at !== undefined || JSON.stringify(c.rec) === JSON.stringify(sent.rec))){ st.delete(sent.key); gone = true; }
+    };
+    tx.oncomplete = () => res(gone);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  }));
+}
 async function flushFormWrites(){
   if(!FB || !FB.ready || !navigator.onLine) return;
   const _tok = _queueTake(_formFlushState); if(!_tok) return;
@@ -11481,13 +11494,12 @@ async function flushFormWrites(){
         /* v241 - `!cur ||` used to delete the row when the RE-READ ITSELF failed,
            which is the one direction that loses work. A row that cannot be read
            is left alone; the next pump re-reads it. */
-        const cur = await idbGet('formWrites', it.key).catch(()=>null);
-        if(cur && cur.at === it.at){ await idbDel('formWrites', it.key); }
+        await _idbDelSent('formWrites', it).catch(()=>{});   /* v354 */
       }catch(e){
         /* v335 (Phase 5) - a public re-send of an answer sheet that already arrived */
         if(await _publicRefusalMeansDelivered(e, 'formWrites', it.key, it).catch(() => false)){
           console.warn('[Sristi] answer sheet already on the server (re-send refused) - dropping the queued copy:', it.key);
-          try{ const cur = await idbGet('formWrites', it.key); if(cur && cur.at === it.at) await idbDel('formWrites', it.key); }catch(x){}
+          try{ await _idbDelSent('formWrites', it); }catch(x){}   /* v354 */
           continue;
         }
         console.warn('[Sristi] forms write failed (will retry):', e);
@@ -11881,6 +11893,8 @@ async function flushOfflineWrites(){
     const items = await idbAll('offlineWrites').catch(()=>[]);
     for(const it of items){
       if(_pubInFlight.has(it.key)) continue;   /* v335 - still being sent by publicPersistRecord */
+      /* v354 - the farmer first, then the visit made at enrolment */
+      if(/#onsite$/.test(it.key) && await idbGet('offlineWrites', it.col + '/' + it.id).catch(() => true)) continue;
       try{
         /* v242 - the shield has to outlast the write it is shielding. It was
            10 seconds while the guarded write below may take 45, so between the
@@ -11908,7 +11922,7 @@ async function flushOfflineWrites(){
           }
           const _g1 = await _fbWriteGuard(fbRef(it.col+'/'+it.id).set(it.rec), _QUEUE_WRITE_MS);
           if(_g1.timedOut){ console.warn('[Sristi] offline write timed out (kept for retry):', it.key); continue; }
-          await idbDel('offlineWrites', it.key);
+          await _idbDelSent('offlineWrites', it);   /* v354 */
           continue;
         }
         /* security fix 17 (NV-28) - this exact farmer id was permanently deleted; replaying
@@ -12030,7 +12044,7 @@ async function flushOfflineWrites(){
           const _g2 = await _fbWriteGuard(fbRef(it.col+'/'+it.id).update(patch), _QUEUE_WRITE_MS);
           if(_g2.timedOut){ console.warn('[Sristi] offline record write timed out (kept for retry):', it.key); continue; }
         }
-        await idbDel('offlineWrites', it.key);
+        await _idbDelSent('offlineWrites', it);   /* v354 */
         /* v332 - a replayed visit or verification writes only its own fields; if the
            farmer's record was missing on the server those fields are now ALL it holds.
            Not awaited: it only fills blanks, and the queue must not wait on it. */
@@ -31519,8 +31533,18 @@ window.addEventListener('message',async ev=>{
         claimVerifications: {},
         onSiteEnrollment: true,
       }));
+      /* v354 - the visit gets its own row in this phone's queue before anything is sent, as a
+         verification does (v272). The queue takes it off when the server has confirmed it; the
+         server's visits are kept, and the same visit is never added twice. */
+      try{
+        await idbPut('offlineWrites', {key:'haatFarmers/' + newRec.id + '#onsite', col:'haatFarmers', id:newRec.id,
+                                       at: Date.now(), atIso: new Date().toISOString(),
+                                       fields: ['visits','stage','fcId'],
+                                       rec: sanitizeForFB(_stripEphemeral(newRec))});
+      }catch(e){ _storageTrouble('offlineWrites-onsite', e); }
       logActivity('verify', `✅ <b>${esc(newRec.name)}</b> enrolled and verified on-site by <b>${esc(SESSION.userName||'FC')}</b> — awaiting admin decision`);
       await saveDB(true);
+      flushOfflineWrites().catch(() => {});   /* v354 */
       render();
       toast('Farmer enrolled & verified — awaiting admin decision');
     } else if(newRec && !PUBLIC_MODE){

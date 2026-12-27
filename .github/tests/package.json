@@ -1,0 +1,1 @@
+{ "name": "farm-verification-tests", "private": true, "description": "Tests on made-up data. Run: bash run.sh", "devDependencies": { "playwright": "1.63.0" } }

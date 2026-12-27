@@ -1,0 +1,19 @@
+name: Live app check
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '47 1 * * *'   # 7:17 in the morning in India
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node .github/tests/live-check.js 12

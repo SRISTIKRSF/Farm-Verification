@@ -1,0 +1,25 @@
+// Two coordinators, one farmer, both without signal; then both send
+const h=require('./harness.js'),{S}=h,D=require('./day.js'),sleep=h.sleep,g=h.get;const VX=process.env.VX||'prev',VY=process.env.VY||'next',O=process.env.ORDER||'xy';
+const urls=x=>(JSON.stringify(x||{}).match(/sristi\/p_[a-z0-9]+_\d+\.jpg/g)||[]);
+h.run(async()=>{const db=D.seed(); await h.startEmu(db);
+ const mk=async(n,u,v)=>{const d=await h.device(n,u,{keep:true,app:v});await d.open();await d.ready();await d.ev(()=>loadForms('HF00005'));await d.ev(()=>loadForms('HF00020'));await sleep(2000);await d.net(false);return d};
+ const work=async(d,T,day)=>{await D.F.verify(d,'HF00005',{tag:T,date:S.day(day),photos:1});await D.F.verify(d,'HF00020',{tag:T+'2',date:S.day(day),photos:1});
+  await d.ev(async T=>{const f=DB.haatFarmers.find(x=>x.id==='HF00010');if(T==='XXX')f.village='X village';else f.taluka='Y taluka';await saveDB(true)},T);await D.convVisit(d,'CF00005',T+' conv',{photo:'C'+T,wait:3000});};
+ const x=await mk('X',S.U.fc1,VX);await work(x,'XXX',2);console.log(h.clock(),'X',x.ver,JSON.stringify(await D.queues(x)));await x.closePage();
+ const y=await mk('Y',S.U.fc2,VY);await work(y,'YYY',1);console.log(h.clock(),'Y',y.ver,JSON.stringify(await D.queues(y)));
+ const [a,b]=O==='xy'?[x,y]:[y,x];
+ const go=async d=>{await d.net(true);if(!d.pg)await d.open();else await d.ev(()=>window.dispatchEvent(new Event('online')));await sleep(9000);const q=await D.settle(d,40000);console.log(h.clock(),d.name,d.ver,'sent',JSON.stringify(q));return q};
+ const look=async w=>{const f5=await g('haatFarmers/HF00005'),f4=await g('haatFarmers/HF00020'),fm=await g('forms/HF00005'),fm4=await g('forms/HF00020'),p=await g('verifPast/HF00005'),p4=await g('verifPast/HF00020'),f10=await g('haatFarmers/HF00010'),c=await g('convFarmers/CF00005');const J=JSON.stringify,has=(o,t)=>J(o||{}).includes(t);const V=v=>(v||[]).map(z=>(z.comments||z.notes||'').slice(0,9)).join('|');
+  h.check(w+': new farmer: both visits once',(f5.visits||[]).length===2&&has(f5.visits,'XXX comm')&&has(f5.visits,'YYY comm'),V(f5.visits));
+  h.check(w+': new farmer: both sheets on the server',has([fm.verif,p],'XXX comm')&&has([fm.verif,p],'YYY comm'),'now '+(fm.verif&&fm.verif.comments)+' past '+Object.values(p||{}).map(z=>z.comments));
+  h.check(w+': new farmer: photo of both sheets has its address',urls([fm.verif,p]).filter((z,i,a)=>a.indexOf(z)===i).length===2,urls([fm.verif,p]).join());
+  h.check(w+': farmer verified before: 3 visits, 3 sheets',(f4.visits||[]).length===3&&has([fm4.verif,p4],'XXX2')&&has([fm4.verif,p4],'YYY2')&&[fm4.verif,...Object.values(p4||{})].some(z=>z&&z.claims&&z.claims.length===60),V(f4.visits)+' past '+Object.values(p4||{}).map(z=>z.comments||z.claims.length));
+  h.check(w+': farmer verified before: photo addresses of both new sheets',urls([fm4.verif,p4]).filter((z,i,a)=>a.indexOf(z)===i).length===2,urls([fm4.verif,p4]).join());
+  h.check(w+': both edits of one farmer',f10.village==='X village'&&f10.taluka==='Y taluka',f10.village+'/'+f10.taluka);
+  h.check(w+': conversion visits of both, once, with photo',(c.visits||[]).filter(z=>/conv$/.test(z.notes||'')).length===2&&urls(c.visits).length===2,V(c.visits)+' '+urls(c.visits).length+' '+(c.visits||[]).map(z=>JSON.stringify(z.photos||z.photo||0).slice(0,90)).join(' | '))};
+ const qa=await go(a);const qb=await go(b);await sleep(6000);await look('after both');h.check('nothing left waiting',![qa,qb].some(q=>q.photoQueue||q.formWrites||q.offlineWrites||q.pending||q.offlineWritesHeld),JSON.stringify([qa,qb]));
+ await a.closePage();await a.open();await a.ready();await sleep(3000);const qa2=await D.settle(a,15000);
+ for(const d of [a,b])await d.ev(async n=>{for(const[c,i]of[['haatFarmers','HF00005'],['haatFarmers','HF00020'],['convFarmers','CF00005']]){const f=DB[c].find(z=>z.id===i);f.remark='later '+n}await saveDB(true)},d.name);await sleep(5000);
+ await look('after a later edit by both');const ups=[...x.uploads,...y.uploads];h.check('no photo twice',new Set(ups.map(u=>u.photo)).size===ups.length,ups.length);
+ console.log(D.bad(x),D.bad(y));if(process.env.W)for(const d of [x,y])console.log(d.name,D.writesTo(d,new RegExp(process.env.W)).join('\n'));
+});

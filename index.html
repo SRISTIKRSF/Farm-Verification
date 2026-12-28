@@ -27529,7 +27529,7 @@ function viewSettings(){
           <label style="font-size:11px;font-weight:700;color:var(--ink-soft);display:block;margin-bottom:4px">Unsigned upload preset</label>
           <input id="cldPreset" value="${esc(cfg.uploadPreset)}" placeholder="e.g. sristi_photos" style="width:100%;padding:9px 11px;border:1px solid var(--line-strong);border-radius:7px;font-family:inherit;font-size:13.5px">
         </div>
-        <div style="display:flex;gap:8px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-primary btn-sm" id="cldSave">${svg(I.check,2.2)}Save</button>
           <button class="btn btn-ghost btn-sm" id="cldTest" ${ok?'':'disabled style="opacity:.5"'}>Test upload</button>
           ${ok?'<button class="btn btn-ghost btn-sm" id="cldFlush">📤 Upload now</button>':''}

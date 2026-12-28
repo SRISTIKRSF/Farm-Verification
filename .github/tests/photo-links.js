@@ -13,7 +13,7 @@ h.run(async()=>{const db=D.seed();
  const F=path.join(process.env.QA_ROOT,'links-'+process.pid+'.json');fs.writeFileSync(F,J({kind:'sristi-photo-links',items:L}));
  const before=await g('forms/HF00005');
  const pick=async()=>{await o.ev(()=>openPhotoLinksModal());await o.pg.setInputFiles('#plFile',F);await o.wait(()=>document.getElementById('plOpen'))};
- await o.ev(()=>{STab='photos'}).catch(()=>{});await pick();const txt=await o.ev(()=>document.querySelector('#modal .modal-body').innerText);
+ await pick();const txt=await o.ev(()=>document.querySelector('#modal .modal-body').innerText);
  h.check('the check counts right and changes nothing',/^3 missing photo links/.test(txt)&&/2 lines were refused/.test(txt)&&/1 already/.test(txt)&&J(await g('forms/HF00005'))===J(before),txt.replace(/\n/g,' | '));
  await o.pg.click('#plGo');await o.wait(()=>document.getElementById('plDone'));const dn=await o.ev(()=>document.getElementById('plDone').innerText);h.check('three filled in',/^3 photo links filled in/.test(dn),dn);
  await sleep(1500);const a=(await g('forms/HF00005')).verif,b=(await g('forms/HF00006')).enrol,c=(await g('convFarmers/CF00005')).visits;
@@ -27,4 +27,6 @@ h.run(async()=>{const db=D.seed();
  const e=await g('forms/HF00005/verif'),z=(await g('convFarmers/CF00005')).visits;h.check('a later edit and visit keep the addresses',e.comments==='edited later'&&e.photos.farm[0].url===C+'HF00005/n1.jpg'&&z.length===2&&z.some(v=>(v.photos||[]).some(x=>x.url===C+'CF00005/n3.jpg')),e.comments+' '+z.length);
  await pick();h.check('the same list again: nothing left to do',await o.ev(()=>document.getElementById('plOpen').textContent==='0'&&!document.getElementById('plGo')));
  h.check('a coordinator does not get the tool',await p.ev(()=>{openPhotoLinksModal();return !document.getElementById('plFile')}));
- await o.ev(()=>{closeModal();location.hash='#settings'}).catch(()=>{});console.log(D.bad(o),D.bad(p))});
+ for(const [n,w] of [['desktop',1300],['phone',390]]){await o.pg.setViewportSize({width:w,height:820});await o.ev(()=>{closeModal();FILTERS.settings=FILTERS.settings||{};FILTERS.settings.tab='photos';ROUTE='settings';render()});await sleep(1200);
+  const s=await o.ev(()=>{const b=document.getElementById('cldLinks');if(!b)return null;const w=document.documentElement.scrollWidth,r=[Math.round(b.getBoundingClientRect().right),b.closest('.card').getBoundingClientRect().right,w];b.style.display='none';r.push(document.documentElement.scrollWidth);b.style.display='';return r});await o.pg.click('#cldLinks');h.check(n+': the button in Settings opens it and fits in its card',s&&s[0]<=s[1]&&s[2]===s[3]&&await o.ev(()=>!!document.getElementById('plFile')),J(s))}
+console.log(D.bad(o),D.bad(p))});

@@ -5355,7 +5355,7 @@ async function fnoHandoverWrite(f, sent){
 }
 /* FARMERNO-HANDOVER-END */
 /* ============ STATE & STORAGE ============ */
-const APP_VERSION = 'v354';
+const APP_VERSION = 'v355';
 const STORE_KEY='sristi_haat_v2_real';
 let DB=null, ROUTE='dashboard', SORT={col:'_sortTs',dir:-1};
 const FILTERS={haat:{},conv:{},fcs:{}};
@@ -24301,6 +24301,113 @@ function openAssignFcModal(id){
   };
 }
 
+/* ============ RESTORE PHOTO LINKS (v355) ============
+   Admin only. Takes a list prepared outside the app - farmer, photo, address - and fills in the
+   address where that very photo is still "to come". The list is a file on the admin's computer;
+   nothing of it is kept in the app.
+   - an address is accepted only from this app's own photo account and that farmer's own folder;
+   - each one is written in a transaction on the photo itself, so an address already there, or a
+     sheet somebody is changing at that moment, is never written over;
+   - running the same list again changes nothing. */
+function _photoLinkRows(text){
+  const j = JSON.parse(text);
+  if(!j || j.kind !== 'sristi-photo-links' || !Array.isArray(j.items)) throw new Error('not a photo link list');
+  const cloud = cloudinaryCfg().cloudName, by = new Map(); let refused = 0;
+  j.items.forEach(x => {
+    const ok = x && (x.c === 'haat' || x.c === 'conv') && /^[A-Za-z0-9_-]{1,60}$/.test(x.f || '') && /^[A-Za-z0-9]{6,40}$/.test(x.p || '')
+      && cloud && typeof x.u === 'string' && /^[A-Za-z0-9_:\/.-]+$/.test(x.u) && x.u.indexOf('..') < 0
+      && x.u.indexOf('https://res.cloudinary.com/' + cloud + '/image/upload/') === 0
+      && x.u.indexOf('/sristi/' + x.f + '/') > 0;
+    if(!ok){ refused++; return; }
+    const k = x.c + '/' + x.f;
+    if(!by.has(k)) by.set(k, {c: x.c, f: x.f, m: new Map()});
+    by.get(k).m.set(x.p, {url: x.u, w: Number(x.w) || 0, h: Number(x.h) || 0, bytes: Number(x.b) || 0});
+  });
+  return {farmers: [...by.values()], refused};
+}
+/* what one farmer's photos look like on the server now: [path, photoId] of each one still open */
+async function _photoLinkSpots(it){
+  const base = it.c === 'conv' ? 'convFarmers/' + it.f + '/visits' : 'forms/' + it.f;
+  const s = await _serverValue(base);
+  if(!s.ok) return null;
+  const open = [], seen = new Set(); let linked = 0;
+  (function walk(x, path){
+    if(!x || typeof x !== 'object') return;
+    if(typeof x.photoId === 'string'){
+      if(!it.m.has(x.photoId)) return;
+      seen.add(x.photoId);
+      if(x.url) linked++; else open.push([path, x.photoId]);
+      return;
+    }
+    Object.keys(x).forEach(k => walk(x[k], path + '/' + k));
+  })(s.val, base);
+  return {open, linked, absent: it.m.size - seen.size};
+}
+async function _photoLinkApply(it){
+  const col = it.c === 'conv' ? 'convFarmers' : 'haatFarmers', out = {done: 0, kept: 0, failed: 0};
+  if(!(DB[col] || []).some(r => r && r.id === it.f) || await _isTombstoned(col, it.f)){ out.failed = it.m.size; return out; }
+  const spots = await _photoLinkSpots(it);
+  if(!spots){ out.failed = it.m.size; return out; }
+  for(const [path, pid] of spots.open){
+    try{
+      const g = await _fbWriteGuard(fbRef(path).transaction(cur => {
+        if(cur === null) return null;                              /* not read yet: ask the server */
+        if(cur.photoId !== pid || cur.url) return undefined;       /* moved, or has its address */
+        return Object.assign({photoId: pid, name: cur.name || ''}, it.m.get(pid));
+      }, undefined, false), 20000);
+      const v = !g.timedOut && g.value && g.value.snapshot && g.value.snapshot.val();
+      if(g.timedOut) out.failed++;
+      else if(g.value.committed && v && v.url === it.m.get(pid).url) out.done++;
+      else out.kept++;
+    }catch(e){ console.warn('[Sristi] photo link:', path, e); out.failed++; }
+  }
+  if(out.done){
+    /* tell the other devices: the farmer's record is what they watch (v215) */
+    const add = {photoLinksAt: new Date().toISOString()};
+    if(col === 'haatFarmers'){
+      /* above both numbers: the record's and the sheet's own can differ */
+      const r = await _serverValue(col + '/' + it.f + '/formsRev'), q = await _serverValue('forms/' + it.f + '/_rev');
+      if(r.ok && q.ok){ add.formsRev = Math.max(Number(r.val) || 0, Number(q.val) || 0) + 1; await _fbWriteGuard(fbRef('forms/' + it.f + '/_rev').set(add.formsRev), 15000).catch(() => {}); }
+    }
+    await _fbWriteGuard(fbRef(col + '/' + it.f).update(add), 15000).catch(e => console.warn('[Sristi] photo link note:', e));
+    if(col === 'haatFarmers'){ const fc = FORMS_CACHE[it.f]; if(fc) fc._complete = false; }
+  }
+  return out;
+}
+async function _photoLinkEach(list, fn, prog){
+  let i = 0, n = 0;
+  await Promise.all([0, 1, 2, 3].map(async () => { while(i < list.length){ const it = list[i++]; await fn(it); n++; if(prog) prog(n, list.length); } }));
+}
+function openPhotoLinksModal(){
+  if(!isAdminUser()) return;
+  const T = 'Restore photo links', close = '<button class="btn btn-ghost" onclick="closeModal()">Close</button>';
+  const prog = (n, m) => { const e = document.getElementById('plProg'); if(e) e.textContent = n + ' / ' + m + ' farmers'; };
+  modalShell(T, '<div class="hint">Choose the photo link list (.json). It is checked first; nothing is changed yet.</div>'
+    + '<input type="file" id="plFile" accept=".json,application/json" style="margin-top:12px;font-size:13px"><div id="plProg" style="margin-top:10px;font-weight:700"></div>', close);
+  document.getElementById('plFile').onchange = async ev => {
+    const file = ev.target.files && ev.target.files[0]; if(!file) return;
+    let L; try{ L = _photoLinkRows(await file.text()); }catch(e){ toast('This is not a photo link list', 'error'); return; }
+    const c = {open: 0, linked: 0, absent: 0, unread: 0}, todo = [];
+    await _photoLinkEach(L.farmers, async it => { const s = await _photoLinkSpots(it); if(!s){ c.unread++; return; } c.open += s.open.length; c.linked += s.linked; c.absent += s.absent; if(s.open.length) todo.push(it); }, prog);
+    if(!document.getElementById('plProg')) return;
+    modalShell(T, '<div class="hint" style="line-height:1.8"><b id="plOpen">' + c.open + '</b> missing photo links can be filled in, for <b>' + todo.length + '</b> farmers.<br>'
+      + c.linked + ' already have a link and stay as they are.<br>' + c.absent + ' photos are no longer on the farmer.'
+      + (L.refused ? '<br>' + L.refused + ' lines were refused (not this farmer\'s photo folder).' : '')
+      + (c.unread ? '<br><b>' + c.unread + ' farmers could not be read</b> - run the list again later.' : '') + '<div id="plProg" style="margin-top:10px;font-weight:700"></div></div>',
+      close + (c.open ? '<button class="btn btn-primary" id="plGo">Fill in ' + c.open + ' links</button>' : ''));
+    const go = document.getElementById('plGo');
+    if(go) go.onclick = async () => {
+      go.disabled = true;
+      const r = {done: 0, kept: 0, failed: 0};
+      await _photoLinkEach(todo, async it => { const x = await _photoLinkApply(it); r.done += x.done; r.kept += x.kept; r.failed += x.failed; }, prog);
+      if(r.done){ logActivity('decision', 'Photo links restored: <b>' + r.done + '</b> photos'); await saveDB(true); }
+      modalShell(T, '<div class="hint" id="plDone" style="line-height:1.8"><b>' + r.done + '</b> photo links filled in.'
+        + (r.kept ? '<br>' + r.kept + ' had changed meanwhile and were left alone.' : '')
+        + (r.failed ? '<br><b>' + r.failed + ' did not go through</b> - run the same list again.' : '') + '</div>', close);
+    };
+  };
+}
+
 /* ============ MODAL: REPAIR UNFINISHED VERIFICATIONS (v195) ============
 
    Finds farmers whose verification form is on the server but whose own row was
@@ -27426,6 +27533,7 @@ function viewSettings(){
           <button class="btn btn-primary btn-sm" id="cldSave">${svg(I.check,2.2)}Save</button>
           <button class="btn btn-ghost btn-sm" id="cldTest" ${ok?'':'disabled style="opacity:.5"'}>Test upload</button>
           ${ok?'<button class="btn btn-ghost btn-sm" id="cldFlush">📤 Upload now</button>':''}
+          ${ok&&isAdminUser()?'<button class="btn btn-ghost btn-sm" id="cldLinks">Restore photo links</button>':''}
         </div>
       </div>
       <div style="margin-top:16px;padding:12px 14px;background:var(--panel-2);border-radius:8px;font-size:12px;color:var(--ink-soft);line-height:1.7">
@@ -27446,6 +27554,7 @@ function viewSettings(){
         ? '📤 <b>'+items.length+'</b> photo'+(items.length===1?'':'s')+' on this device waiting to upload'+(ok?' (uploads run automatically).':' — they upload as soon as Cloudinary is connected.')
         : 'No photos waiting on this device.';
     }).catch(()=>{});
+    if($('#cldLinks')) $('#cldLinks').onclick = openPhotoLinksModal;   /* v355 */
     $('#cldSave').onclick = async () => {
       DB.settings = DB.settings || {};
       DB.settings.cloudinary = {

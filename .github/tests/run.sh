@@ -29,6 +29,6 @@ fin(){ local i; for i in "${!PIDS[@]}"; do if wait "${PIDS[$i]}"; then echo "PAS
 cd "$HERE"
 if [ $GROUP = 1 ] || [ $GROUP = all ]; then go month-start X=1; go update-day MODE=online; go photo-place X=1; fin; fi
 if [ $GROUP = 2 ] || [ $GROUP = all ]; then go update-day MODE=offline; go lists X=1; go photo-upload X=1; fin; fi
-if [ $GROUP = 3 ] || [ $GROUP = all ]; then go two-devices VX=next; go mobilizer MODE=offline; go office-and-phone ORDER=office; fin; go queue VX=next; go update-day MODE=offline FROM=next; go photo-links X=1; fin; fi
+if [ $GROUP = 3 ] || [ $GROUP = all ]; then go two-devices VX=next; go mobilizer MODE=offline; go office-and-phone ORDER=office; fin; go queue VX=next; go update-day MODE=offline FROM=next; go photo-links X=1; go photo-format X=1; fin; fi
 [ $FAILED = 0 ] && echo "ALL TESTS PASSED for $NOW" || echo "TESTS FAILED - do not publish"
 exit $FAILED

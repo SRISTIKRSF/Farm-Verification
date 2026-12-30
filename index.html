@@ -5355,7 +5355,7 @@ async function fnoHandoverWrite(f, sent){
 }
 /* FARMERNO-HANDOVER-END */
 /* ============ STATE & STORAGE ============ */
-const APP_VERSION = 'v355';
+const APP_VERSION = 'v356';
 const STORE_KEY='sristi_haat_v2_real';
 let DB=null, ROUTE='dashboard', SORT={col:'_sortTs',dir:-1};
 const FILTERS={haat:{},conv:{},fcs:{}};
@@ -10258,10 +10258,17 @@ function _safePhotoUrl(u){
   if(/^blob:/i.test(s))        return s;   // in-session object URLs
   return '';
 }
+/* v356 - most browsers cannot show an iPhone-format photo (.heic / .heif). The photo service gives
+   the same picture as a JPG when the address asks for it. Only what the screen loads changes: the
+   saved address and the original photo stay as they are. */
+function _photoViewUrl(u){
+  return /^https:\/\/res\.cloudinary\.com\/[^\/?#]+\/image\/upload\/[^?#]+\.hei[cf]$/i.test(u)
+    ? u.replace('/image/upload/', '/image/upload/f_jpg,q_auto/') : u;
+}
 function photoSrc(p){
   if(!p) return '';
-  if(typeof p === 'string') return _safePhotoUrl(p);
-  if(p.url) return _safePhotoUrl(p.url);
+  if(typeof p === 'string') return _photoViewUrl(_safePhotoUrl(p));
+  if(p.url) return _photoViewUrl(_safePhotoUrl(p.url));
   if(p.data) return _safePhotoUrl(p.data);
   if(p.photoId && _photoSession[p.photoId]) return _safePhotoUrl(_photoSession[p.photoId]);
   return '';
